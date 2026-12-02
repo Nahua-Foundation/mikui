@@ -77,6 +77,7 @@ use tokio::sync::oneshot;
 
 use super::filter::Needle;
 use super::lens::{self, LensMode};
+use super::query::Query;
 use super::quota::{QuotaEstimate, QuotaMeter};
 use super::raw_consumer::{self, RawQueue, RawTopic};
 use super::store::MessageStore;
@@ -3295,14 +3296,14 @@ impl Worker {
 // ровно то, что стоит проверять юнит-тестами, и запирать её внутри
 // непостроимого типа значило бы оставить её непокрытой.
 
-/// Разобранный запрос: иглы готовятся один раз на проход по буферу, а не на
+/// Разобранный запрос: условия готовятся один раз на проход по буферу, а не на
 /// каждое сообщение.
 struct PreparedFilter {
     /// Запрос «где угодно»: подходит совпадение в любом из полей.
-    anywhere: Needle,
-    key: Needle,
-    headers: Needle,
-    value: Needle,
+    anywhere: Query,
+    key: Query,
+    headers: Query,
+    value: Query,
     /// Разбирать ли тело перед поиском. Флаг фронта сам по себе ничего не
     /// значит — без схемы разбирать нечем.
     decode_value: bool,
@@ -3311,18 +3312,18 @@ struct PreparedFilter {
 impl PreparedFilter {
     fn new(filter: &MessageFilter, has_decoder: bool) -> Self {
         Self {
-            anywhere: Needle::new(&filter.anywhere, filter.case_sensitive),
-            key: Needle::new(&filter.key, filter.case_sensitive),
-            headers: Needle::new(&filter.headers, filter.case_sensitive),
-            value: Needle::new(&filter.value, filter.case_sensitive),
+            anywhere: Query::new(&filter.anywhere, filter.case_sensitive),
+            key: Query::new(&filter.key, filter.case_sensitive),
+            headers: Query::new(&filter.headers, filter.case_sensitive),
+            value: Query::new(&filter.value, filter.case_sensitive),
             decode_value: filter.search_decoded && has_decoder,
         }
     }
 
-    /// Пусты ли все иглы, то есть «не фильтровать».
+    /// Пусты ли все запросы, то есть «не фильтровать».
     ///
     /// `search_decoded` сюда намеренно не входит: он задаёт, ГДЕ искать, а не
-    /// ЧТО. Учитывать его значило бы на голом флаге с пустыми иглами уйти в
+    /// ЧТО. Учитывать его значило бы на голом флаге с пустыми запросами уйти в
     /// медленный путь по всему буферу с запросом, который и так совпадает со
     /// всем подряд.
     fn is_empty(&self) -> bool {
@@ -3338,48 +3339,81 @@ impl PreparedFilter {
         &self,
         key: &[u8],
         value: &[u8],
-        mut headers: impl Iterator<Item = &'a [u8]> + Clone,
+        headers: impl Iterator<Item = &'a [u8]> + Clone,
         decoder: Option<&Decoder>,
     ) -> bool {
+        // Разбор тела — один на сообщение, а не на условие. Запрос из трёх
+        // слов иначе разбирал бы одно и то же тело трижды, и это была бы уже
+        // не фильтрация, а полный проход по буферу на каждое нажатие клавиши.
+        let mut decoded = LazyDecoded::new(self.decode_value.then_some(decoder).flatten());
+
         // Ключ ищем только по сырым байтам: он не protobuf, разбирать нечего.
-        if !self.key.matches(key) {
+        if !self.key.matches(|needle| needle.matches(key)) {
             return false;
         }
-        if !self.headers.is_empty() && !headers.clone().any(|c| self.headers.matches(c)) {
+        if !self
+            .headers
+            .matches(|needle| headers.clone().any(|chunk| needle.matches(chunk)))
+        {
             return false;
         }
-        if !self.value.is_empty() && !self.body_matches(&self.value, value, decoder) {
+        if !self
+            .value
+            .matches(|needle| body_matches(needle, value, &mut decoded))
+        {
             return false;
-        }
-        if self.anywhere.is_empty() {
-            return true;
         }
         // Порядок здесь — от дешёвого к дорогому: ключ короткий, заголовков
         // единицы, тело может оказаться мегабайтом, а декодирование его же
         // стоит дороже всего остального вместе.
-        self.anywhere.matches(key)
-            || headers.any(|chunk| self.anywhere.matches(chunk))
-            || self.body_matches(&self.anywhere, value, decoder)
+        self.anywhere.matches(|needle| {
+            needle.matches(key)
+                || headers.clone().any(|chunk| needle.matches(chunk))
+                || body_matches(needle, value, &mut decoded)
+        })
+    }
+}
+
+/// Поиск по телу: сначала по сырым байтам, разбор — только на промахе.
+///
+/// Строковые поля protobuf лежат на проводе непрерывным UTF-8 и находятся без
+/// разбора, поэтому обычный запрос по содержимому не платит за декодер вовсе;
+/// платит только настоящий промах или запрос по имени поля.
+///
+/// Это важно: `SetFilter` пересобирает представление на каждое нажатие
+/// клавиши, и полный разбор буфера там встал бы поперёк того же потока,
+/// который отдаёт окна на экран.
+fn body_matches(needle: &Needle, value: &[u8], decoded: &mut LazyDecoded<'_>) -> bool {
+    needle.matches(value)
+        || decoded
+            .get(value)
+            .is_some_and(|json| needle.matches(json.as_bytes()))
+}
+
+/// Разобранное тело одного сообщения, посчитанное не раньше, чем понадобится,
+/// и не чаще одного раза.
+///
+/// Живёт ровно одно сообщение: держать разобранные тела дольше значило бы
+/// держать в памяти второй буфер, заметно больше первого.
+struct LazyDecoded<'a> {
+    decoder: Option<&'a Decoder>,
+    /// Внешний `None` — ещё не разбирали; внутренний — разобрать не вышло.
+    json: Option<Option<String>>,
+}
+
+impl<'a> LazyDecoded<'a> {
+    fn new(decoder: Option<&'a Decoder>) -> Self {
+        Self {
+            decoder,
+            json: None,
+        }
     }
 
-    /// Поиск по телу: сначала по сырым байтам, разбор — только на промахе.
-    ///
-    /// Строковые поля protobuf лежат на проводе непрерывным UTF-8 и находятся
-    /// без разбора, поэтому обычный запрос по содержимому не платит за декодер
-    /// вовсе; платит только настоящий промах или запрос по имени поля.
-    ///
-    /// Это важно: `SetFilter` пересобирает представление на каждое нажатие
-    /// клавиши, и полный разбор буфера там встал бы поперёк того же потока,
-    /// который отдаёт окна на экран.
-    fn body_matches(&self, needle: &Needle, value: &[u8], decoder: Option<&Decoder>) -> bool {
-        if needle.matches(value) {
-            return true;
-        }
-        self.decode_value
-            && decoder.is_some_and(|d| {
-                d.decode(value)
-                    .is_ok_and(|json| needle.matches(json.as_bytes()))
-            })
+    fn get(&mut self, value: &[u8]) -> Option<&str> {
+        let decoder = self.decoder?;
+        self.json
+            .get_or_insert_with(|| decoder.decode(value).ok())
+            .as_deref()
     }
 }
 
@@ -4225,6 +4259,57 @@ mod tests {
         filter.key = String::new();
         filter.headers = "x-request-id".to_string();
         assert_eq!(view_of(&store, &filter, None), vec![2]);
+    }
+
+    /// Отрицание спрашивает про всё поле целиком, а не про каждый его кусок.
+    ///
+    /// Самое дорогое место этого правила — заголовки: их у сообщения много, и
+    /// «нашёлся заголовок без qa» подошло бы почти каждому.
+    #[test]
+    fn a_negated_query_asks_about_the_whole_field() {
+        let store = store_with_headers(&headers_rows());
+
+        // `trace` лежит в заголовках у первого и второго — остальные, включая
+        // тех, у кого заголовков нет вовсе, проходят.
+        assert_eq!(
+            view_of(&store, &headers_filter("!trace"), None),
+            vec![0, 3, 4]
+        );
+        // У третьего и четвёртого `content-type` есть — оба отпадают, хотя
+        // значение `json` слова `content-type` и не содержит.
+        assert_eq!(
+            view_of(&store, &headers_filter("!content-type"), None),
+            vec![0, 1, 2]
+        );
+        // «Где угодно» — то же самое сразу по ключу, заголовкам и телу.
+        assert_eq!(view_of(&store, &anywhere_filter("!trace"), None), vec![4]);
+    }
+
+    /// Условия внутри одного поля складываются теми же И, ИЛИ и якорями, что и
+    /// в фильтре списка топиков.
+    #[test]
+    fn conditions_inside_one_field_compose() {
+        let store = store_with_headers(&headers_rows());
+
+        // ИЛИ: по разным местам сразу.
+        assert_eq!(
+            view_of(&store, &anywhere_filter("trace|content-type"), None),
+            vec![0, 1, 2, 3, 4]
+        );
+        // И: оба условия в одном поле, пусть и в разных его кусках.
+        assert_eq!(
+            view_of(&store, &anywhere_filter("trace content-type"), None),
+            vec![3]
+        );
+        // Якорь — по краю куска: имя заголовка начинается с `x-`, а значение
+        // второго на `trace-42` целиком и равно.
+        assert_eq!(view_of(&store, &headers_filter("^x-"), None), vec![1, 2]);
+        assert_eq!(
+            view_of(&store, &headers_filter("^trace-42$"), None),
+            vec![2]
+        );
+        // Отрицание и обычное условие вместе.
+        assert_eq!(view_of(&store, &anywhere_filter("k !trace"), None), vec![4]);
     }
 
     #[test]

@@ -40,6 +40,8 @@ import {
 import { Tab } from './components/Tab';
 import { MenuItem } from './components/MenuItem';
 import { IconAction } from './components/IconAction';
+import { FilterHelp } from './components/FilterHelp';
+import { PLAIN_INPUT } from './plainInput';
 import { FormatSelect, needsSchema } from './components/FormatSelect';
 import { hasEnvelope, LensSelect } from './components/LensSelect';
 import { ReadOrder } from './components/ReadOrder';
@@ -323,6 +325,7 @@ export function HeaderDesktop({
                     сообщениях», а находило только в одном из трёх мест.
                     Прицельные запросы остались в панели рядом. */}
                 <Input
+                  {...PLAIN_INPUT}
                   value={filters.anywhere}
                   onChange={(e) => onFiltersChange({ ...filters, anywhere: e.target.value })}
                   placeholder="Search everywhere"
@@ -330,13 +333,14 @@ export function HeaderDesktop({
                   title={
                     isSearching
                       ? FILTER_LOCKED
-                      : 'Matches the key, the headers or the body. Narrow it down in the filters.'
+                      : 'Matches the key, the headers or the body. A space means all of them, a|b means either. Narrow it down in the filters.'
                   }
-                  // Место под крестик освобождается только когда он есть:
-                  // пустому полю лишний отступ ни к чему. Ровно так же устроено
-                  // поле поиска по названиям топиков.
+                  // Справа три кнопки: фильтры, шпаргалка и крестик. Место под
+                  // крестик освобождается только когда он есть — пустому полю
+                  // лишний отступ ни к чему. Ровно так же устроено поле поиска
+                  // по названиям топиков, только кнопок там две.
                   className={`bg-surface border-edge text-strong font-mono placeholder:text-dim pl-8 w-64 ${
-                    filters.anywhere ? 'pr-14' : 'pr-9'
+                    filters.anywhere ? 'pr-20' : 'pr-12'
                   }`}
                 />
                 {/* Крестик заперт вместе с полем, а не спрятан: во время
@@ -349,7 +353,7 @@ export function HeaderDesktop({
                     onClick={() => onFiltersChange({ ...filters, anywhere: '' })}
                     disabled={isSearching}
                     title={isSearching ? FILTER_LOCKED : 'Clear search'}
-                    className={`absolute right-[26px] top-1/2 -translate-y-1/2 flex items-center transition-colors p-0 border-none bg-transparent disabled:cursor-not-allowed ${
+                    className={`absolute right-[50px] top-1/2 -translate-y-1/2 flex items-center transition-colors p-0 border-none bg-transparent disabled:cursor-not-allowed ${
                       isSearching
                         ? 'text-dim opacity-50'
                         : 'text-dim hover:text-strong cursor-pointer'
@@ -358,6 +362,28 @@ export function HeaderDesktop({
                     <X className="size-4" />
                   </button>
                 )}
+                {/* Шпаргалка — та же, что у фильтра имён, плюс две строки про
+                    то, чего в именах не бывает: кавычки и вставку JSON.
+                    Открывается влево (`end`): поле стоит у правого края шапки,
+                    и попоувер, выровненный по левому краю, уехал бы за экран.
+
+                    Заперта она НЕ вместе с полем: глубокий поиск запрещает
+                    менять фильтр, но не запрещает выяснять, что набрано в уже
+                    запертой строке. */}
+                <FilterHelp
+                  className="right-[26px]"
+                  align="end"
+                  extra={[
+                    ['`a b`', 'the phrase "a b", spaces and all'],
+                    ['"k": 1', 'pasted JSON, as shown in the message'],
+                  ]}
+                  example={
+                    <>
+                      <span className="text-brand">{'"status": "paid" !refund'}</span> — the paid
+                      ones, refunds aside
+                    </>
+                  }
+                />
                 <DropdownMenu>
                   <DropdownMenuTrigger
                     title={
@@ -386,6 +412,7 @@ export function HeaderDesktop({
                       <div className="space-y-2">
                         <Label className="font-mono text-sm text-soft">Anywhere</Label>
                         <Input
+                          {...PLAIN_INPUT}
                           value={filters.anywhere}
                           onChange={(e) =>
                             onFiltersChange({ ...filters, anywhere: e.target.value })
@@ -397,6 +424,7 @@ export function HeaderDesktop({
                       <div className="space-y-2">
                         <Label className="font-mono text-sm text-soft">Key</Label>
                         <Input
+                          {...PLAIN_INPUT}
                           value={filters.key}
                           onChange={(e) => onFiltersChange({ ...filters, key: e.target.value })}
                           placeholder="Filter by key..."
@@ -411,6 +439,7 @@ export function HeaderDesktop({
                           Headers
                         </Label>
                         <Input
+                          {...PLAIN_INPUT}
                           value={filters.headers}
                           onChange={(e) => onFiltersChange({ ...filters, headers: e.target.value })}
                           placeholder="Filter by header name or value..."
@@ -420,12 +449,16 @@ export function HeaderDesktop({
                       <div className="space-y-2">
                         <Label className="font-mono text-sm text-soft">Message</Label>
                         <Input
+                          {...PLAIN_INPUT}
                           value={filters.value}
                           onChange={(e) => onFiltersChange({ ...filters, value: e.target.value })}
                           placeholder="Filter by message content..."
                           className="bg-surface border-edge text-strong font-mono placeholder:text-dim"
                         />
                       </div>
+                      {/* Синтаксис сюда не продублирован: он один на все четыре
+                          поля и живёт шпаргалкой у поля в шапке. Две копии
+                          списка операторов разошлись бы молча. */}
                       {/* Несколько заполненных полей — это И: каждое сужает
                           отбор. Сказать об этом здесь дешевле, чем дать
                           гадать, почему два запроса вместе находят меньше. */}

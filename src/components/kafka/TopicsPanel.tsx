@@ -6,6 +6,7 @@ import { Virtuoso } from 'react-virtuoso';
 import { TopicRow } from './components/TopicRow';
 import { TopicPeek, PeekAnchor } from './components/TopicPeek';
 import { FilterHelp } from './components/FilterHelp';
+import { PLAIN_INPUT } from './plainInput';
 import { TopicQuery, matchesQuery, narrowsToMatch, parseTopicQuery } from './topicFilter';
 
 const DEFAULT_WIDTH = 220;
@@ -417,6 +418,7 @@ export function TopicsPanel({
         <div className="relative">
           <Search className="absolute left-2 top-1/2 transform -translate-y-1/2 size-4 text-dim" />
           <Input
+            {...PLAIN_INPUT}
             value={topicFilter}
             onChange={(e) => setTopicFilter(e.target.value)}
             placeholder="Filter topics..."
@@ -436,7 +438,16 @@ export function TopicsPanel({
               <X className="size-4" />
             </button>
           )}
-          <FilterHelp />
+          {/* Пример взят настоящий: имена, различающиеся одним хвостом, и
+              есть тот повод, по которому всё это заведено. */}
+          <FilterHelp
+            example={
+              <>
+                <span className="text-brand">text$ !name-2</span> — ends with "text", but not the
+                "name-2" ones
+              </>
+            }
+          />
         </div>
       </div>
 
