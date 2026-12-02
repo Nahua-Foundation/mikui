@@ -1,5 +1,9 @@
 //! Поиск подстроки по сырым байтам сообщения.
 //!
+//! Одно условие из запроса — одна игла; как запрос делится на условия, знает
+//! [`super::query`], а этот модуль отвечает за то, как ОДНА игла ищется в одном
+//! куске байт.
+//!
 //! Смысл в том, чтобы не декодировать тело в UTF-8 и ничего не аллоцировать:
 //! фильтр прогоняется по всему буферу на каждое изменение запроса, и любая
 //! аллокация на сообщение здесь превращается в десятки тысяч аллокаций.
@@ -16,6 +20,18 @@
 
 use memchr::memmem;
 
+/// Края, к которым условие привязано: `^` и `$` из запроса.
+///
+/// Край — это край ТОГО КУСКА, в котором идёт поиск, а не всего сообщения:
+/// ключа целиком, одного имени или значения заголовка, тела целиком. Иначе
+/// `^` в поиске по заголовкам нечему было бы соответствовать — заголовки не
+/// лежат одной строкой.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Anchors {
+    pub start: bool,
+    pub end: bool,
+}
+
 /// Подготовленный поисковый запрос.
 ///
 /// Режим выбирается один раз при разборе запроса, а не на каждом сообщении:
@@ -27,11 +43,17 @@ pub struct Needle {
     /// пробелам в этом запросе взяться неоткуда, и второй проход был бы
     /// повторением первого.
     loose: Option<Loose>,
+    anchors: Anchors,
 }
 
 /// Буквальный поиск — тот, что был здесь всегда.
 enum Exact {
-    /// Пустой запрос совпадает всегда — «не фильтровать».
+    /// Пустое условие совпадает всегда.
+    ///
+    /// Разбор запроса такого условия не выдаёт — огрызок вроде `!` он
+    /// отбрасывает целиком, — но байтовые пути ниже начинаются с `needle[0]`,
+    /// и ветка остаётся тем, чем была: страховкой от пустой иглы, а не
+    /// рабочим режимом.
     Empty,
     Sensitive(Vec<u8>),
     /// Игла целиком ASCII: работает быстрый байтовый путь.
@@ -49,7 +71,7 @@ enum Exact {
 }
 
 impl Needle {
-    pub fn new(text: &str, case_sensitive: bool) -> Self {
+    pub fn new(text: &str, case_sensitive: bool, anchors: Anchors) -> Self {
         let exact = if text.is_empty() {
             Exact::Empty
         } else if case_sensitive {
@@ -62,15 +84,17 @@ impl Needle {
         Self {
             loose: Loose::compile(text, case_sensitive),
             exact,
+            anchors,
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        matches!(self.exact, Exact::Empty)
-    }
-
+    /// `#[inline]` здесь не украшение: иглу вызывают через замыкание из
+    /// [`super::query`], и без подсказки вызов не раскрывается в цикл по
+    /// буферу. Замерено — полмиллисекунды на пятьдесят тысяч сообщений, то
+    /// есть треть всей стоимости обычного запроса.
+    #[inline]
     pub fn matches(&self, haystack: &[u8]) -> bool {
-        if self.exact.matches(haystack) {
+        if self.exact.matches(haystack, self.anchors) {
             return true;
         }
         // Нежёсткий проход — ТОЛЬКО на промахе буквального. Так запрос, который
@@ -79,12 +103,21 @@ impl Needle {
         // и нетронутым.
         self.loose
             .as_ref()
-            .is_some_and(|loose| loose.matches(haystack))
+            .is_some_and(|loose| loose.matches(haystack, self.anchors))
     }
 }
 
 impl Exact {
-    fn matches(&self, haystack: &[u8]) -> bool {
+    /// Поиск без якорей — тот самый горячий путь, по которому идёт почти
+    /// каждое условие.
+    ///
+    /// Отдельной функцией, а не веткой в общем `match`: с якорями вариантов
+    /// вчетверо больше, и сложенные в одно тело они перестают помещаться в
+    /// порог инлайна. Это стоило замеренных полутора миллисекунд на буфер в
+    /// пятьдесят тысяч сообщений — ровно на ровном месте, потому что работа
+    /// при этом не менялась.
+    #[inline]
+    fn contains(&self, haystack: &[u8]) -> bool {
         match self {
             Exact::Empty => true,
             // SIMD-ускоренный путь.
@@ -93,6 +126,41 @@ impl Exact {
             Exact::UnicodeInsensitive(n) => unicode_contains(haystack, n),
         }
     }
+
+    fn matches(&self, haystack: &[u8], anchors: Anchors) -> bool {
+        if !anchors.start && !anchors.end {
+            return self.contains(haystack);
+        }
+        match self {
+            Exact::Empty => true,
+            Exact::Sensitive(n) => match (anchors.start, anchors.end) {
+                (true, false) => haystack.starts_with(n),
+                (false, true) => haystack.ends_with(n),
+                _ => haystack == n.as_slice(),
+            },
+            Exact::AsciiInsensitive(n) => match (anchors.start, anchors.end) {
+                (true, false) => {
+                    edge(haystack, n.len(), true).is_some_and(|e| e.eq_ignore_ascii_case(n))
+                }
+                (false, true) => {
+                    edge(haystack, n.len(), false).is_some_and(|e| e.eq_ignore_ascii_case(n))
+                }
+                _ => haystack.eq_ignore_ascii_case(n),
+            },
+            Exact::UnicodeInsensitive(n) => unicode_anchored(haystack, n, anchors),
+        }
+    }
+}
+
+/// Ровно `len` байт с нужного края. `None` — их там столько нет.
+fn edge(haystack: &[u8], len: usize, start: bool) -> Option<&[u8]> {
+    if len > haystack.len() {
+        return None;
+    }
+    Some(match start {
+        true => &haystack[..len],
+        false => &haystack[haystack.len() - len..],
+    })
 }
 
 /// Знаки, вокруг которых JSON-форматирование ставит пробелы по своему
@@ -194,15 +262,37 @@ impl Loose {
         })
     }
 
-    fn matches(&self, haystack: &[u8]) -> bool {
-        // По валидным кускам, как и `unicode_contains`: запрос — валидный
+    fn matches(&self, haystack: &[u8], anchors: Anchors) -> bool {
+        // По валидным кускам, как и `unicode_matches`: запрос — валидный
         // UTF-8, значит его вхождение не может пересекать негодный байт.
-        haystack
-            .utf8_chunks()
-            .any(|chunk| self.matches_in(chunk.valid()))
+        //
+        // Якорь при этом смотрит на край ВСЕГО среза, а не куска: кусок,
+        // который до нужного края не дотягивается, заякоренному совпадению не
+        // подходит, сколько бы оно в нём ни находилось.
+        let mut at = 0usize;
+        for chunk in haystack.utf8_chunks() {
+            let valid = chunk.valid();
+            let fits =
+                (!anchors.start || at == 0) && (!anchors.end || at + valid.len() == haystack.len());
+            if fits && self.matches_in(valid, anchors) {
+                return true;
+            }
+            // С нулевого байта начинается только первый кусок — дальше якорю
+            // начала искать негде.
+            if anchors.start {
+                return false;
+            }
+            at += valid.len() + chunk.invalid().len();
+        }
+        false
     }
 
-    fn matches_in(&self, haystack: &str) -> bool {
+    fn matches_in(&self, haystack: &str, anchors: Anchors) -> bool {
+        if anchors.start {
+            return self
+                .matches_at(haystack)
+                .is_some_and(|len| !anchors.end || len == haystack.len());
+        }
         let mut from = 0usize;
         while from <= haystack.len() {
             let tail = &haystack[from..];
@@ -210,8 +300,13 @@ impl Loose {
                 return false;
             };
             let start = from + at;
-            if self.matches_at(&haystack[start..]) {
-                return true;
+            // При якоре конца годится не любое совпадение, а только доходящее
+            // до края, — поэтому кандидаты перебираются дальше первого
+            // удачного, а не только дальше первого неудачного.
+            if let Some(len) = self.matches_at(&haystack[start..]) {
+                if !anchors.end || start + len == haystack.len() {
+                    return true;
+                }
             }
             // Следующий кандидат — с следующего символа, а не байта: резать
             // строку посреди символа нельзя.
@@ -243,24 +338,29 @@ impl Loose {
             .map(|(i, _)| i)
     }
 
-    fn matches_at(&self, haystack: &str) -> bool {
+    /// Сколько байт стога съело совпадение, начавшееся здесь. `None` — не
+    /// совпало.
+    ///
+    /// Длина нужна якорю конца: зазоры растяжимые, поэтому по длине запроса её
+    /// не вычислить, а знать, доехало ли совпадение до края, иначе нельзя.
+    fn matches_at(&self, haystack: &str) -> Option<usize> {
         let mut rest = haystack;
         for piece in &self.pieces {
             match piece {
-                Piece::Text(text) => match self.consume(rest, text) {
-                    Some(len) => rest = &rest[len..],
-                    None => return false,
-                },
+                Piece::Text(text) => {
+                    let len = self.consume(rest, text)?;
+                    rest = &rest[len..];
+                }
                 Piece::Gap { required } => {
                     let skipped = rest.len() - rest.trim_start().len();
                     if *required && skipped == 0 {
-                        return false;
+                        return None;
                     }
                     rest = &rest[skipped..];
                 }
             }
         }
-        true
+        Some(haystack.len() - rest.len())
     }
 
     /// Сколько байт стога съел кусок запроса. `None` — не съел вовсе.
@@ -268,16 +368,7 @@ impl Loose {
         if self.sensitive {
             return haystack.starts_with(text).then_some(text.len());
         }
-        let mut chars = haystack.char_indices();
-        let mut eaten = 0usize;
-        for wanted in text.chars() {
-            let (at, c) = chars.next()?;
-            if !eq_fold(c, wanted) {
-                return None;
-            }
-            eaten = at + c.len_utf8();
-        }
-        Some(eaten)
+        fold_prefix_len(haystack, text.chars())
     }
 }
 
@@ -349,21 +440,68 @@ fn unicode_contains(haystack: &[u8], needle: &[char]) -> bool {
         .any(|chunk| str_contains_fold(chunk.valid(), needle))
 }
 
+/// То же, но с привязкой к краю среза.
+fn unicode_anchored(haystack: &[u8], needle: &[char], anchors: Anchors) -> bool {
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let chars = || needle.iter().copied();
+    match (anchors.start, anchors.end) {
+        (true, false) => fold_prefix_len(first_valid(haystack), chars()).is_some(),
+        (false, true) => last_valid(haystack).is_some_and(|tail| ends_with_fold(tail, needle)),
+        // Совпало ровно столько байт, сколько их в срезе, — значит он весь
+        // оказался валидным и весь ушёл в иглу.
+        _ => fold_prefix_len(first_valid(haystack), chars()) == Some(haystack.len()),
+    }
+}
+
+/// Валидный кусок в самом начале среза — единственное, где может начаться
+/// заякоренное в начало совпадение. Пустой, если срез начинается с негодного
+/// байта: символа там нет, и совпадать нечему.
+fn first_valid(haystack: &[u8]) -> &str {
+    haystack.utf8_chunks().next().map_or("", |c| c.valid())
+}
+
+/// Валидный кусок, доходящий до самого конца среза. `None` — срез кончается
+/// негодными байтами, и символа на его конце попросту нет.
+fn last_valid(haystack: &[u8]) -> Option<&str> {
+    let last = haystack.utf8_chunks().last()?;
+    last.invalid().is_empty().then(|| last.valid())
+}
+
 fn str_contains_fold(haystack: &str, needle: &[char]) -> bool {
     let first = needle[0];
     // Отсев по первому символу вместо `memchr` по его ведущим байтам:
     // множество символов, складывающихся в данный, шире, чем {сам, нижний,
     // верхний} — есть U+212A KELVIN SIGN, U+017F ſ и титульные диграфы вроде
     // U+01C5. Байтовый отсев по трём вариантам молча терял бы такие совпадения.
-    haystack
-        .char_indices()
-        .any(|(i, c)| eq_fold(c, first) && starts_with_fold(&haystack[i..], needle))
+    haystack.char_indices().any(|(i, c)| {
+        eq_fold(c, first) && fold_prefix_len(&haystack[i..], needle.iter().copied()).is_some()
+    })
 }
 
-fn starts_with_fold(haystack: &str, needle: &[char]) -> bool {
-    let mut chars = haystack.chars();
+/// Сколько байт стога покрыла игла, приложенная к его началу. `None` — не
+/// сошлась.
+fn fold_prefix_len(haystack: &str, needle: impl Iterator<Item = char>) -> Option<usize> {
+    let mut chars = haystack.char_indices();
+    let mut eaten = 0usize;
+    for wanted in needle {
+        let (at, c) = chars.next()?;
+        if !eq_fold(c, wanted) {
+            return None;
+        }
+        eaten = at + c.len_utf8();
+    }
+    Some(eaten)
+}
+
+/// То же с конца. Длину тут считать не нужно: якорю конца важно только то, что
+/// игла легла вплотную к краю.
+fn ends_with_fold(haystack: &str, needle: &[char]) -> bool {
+    let mut chars = haystack.chars().rev();
     needle
         .iter()
+        .rev()
         .all(|&n| chars.next().is_some_and(|c| eq_fold(c, n)))
 }
 
@@ -385,15 +523,24 @@ mod tests {
     /// и переписывать их под подготовленную иглу значило бы переписать сетку
     /// вместе с тем, что она стережёт.
     fn contains(haystack: &[u8], needle: &str, case_sensitive: bool) -> bool {
-        Needle::new(needle, case_sensitive).matches(haystack)
+        Needle::new(needle, case_sensitive, Anchors::default()).matches(haystack)
+    }
+
+    /// Заякоренный вариант того же фасада: `start`/`end` — это `^` и `$`.
+    fn anchored(
+        haystack: &[u8],
+        needle: &str,
+        start: bool,
+        end: bool,
+        case_sensitive: bool,
+    ) -> bool {
+        Needle::new(needle, case_sensitive, Anchors { start, end }).matches(haystack)
     }
 
     #[test]
     fn empty_needle_always_matches() {
         assert!(contains(b"anything", "", true));
         assert!(contains(b"", "", false));
-        assert!(Needle::new("", false).is_empty());
-        assert!(!Needle::new("a", false).is_empty());
     }
 
     #[test]
@@ -649,5 +796,108 @@ mod tests {
     fn the_loose_pass_retries_after_a_false_candidate() {
         let body = br#"{"a":1,"aa":{"b": 2}}"#;
         assert!(contains(body, r#""aa": {"b":2}"#, true));
+    }
+
+    // --- Якоря ---------------------------------------------------------------
+    //
+    // `^` и `$` привязывают условие к краям того куска, в котором идёт поиск.
+
+    #[test]
+    fn anchors_pin_the_match_to_an_edge() {
+        assert!(anchored(b"order-42", "order", true, false, true));
+        assert!(!anchored(b"my-order-42", "order", true, false, true));
+        assert!(anchored(b"order-42", "42", false, true, true));
+        assert!(!anchored(b"order-42-x", "42", false, true, true));
+        // Оба якоря сразу — это равенство целиком, а не «начинается и
+        // заканчивается».
+        assert!(anchored(b"order", "order", true, true, true));
+        assert!(!anchored(b"order-42", "order", true, true, true));
+        assert!(!anchored(b"xorderx", "order", true, true, true));
+    }
+
+    #[test]
+    fn anchors_fold_case_in_ascii_and_cyrillic() {
+        assert!(anchored(b"Order-42", "order", true, false, false));
+        assert!(!anchored(b"Order-42", "order", true, false, true));
+        assert!(anchored(
+            "Москва-01".as_bytes(),
+            "москва",
+            true,
+            false,
+            false
+        ));
+        assert!(anchored("Москва-01".as_bytes(), "01", false, true, false));
+        assert!(anchored("МОСКВА".as_bytes(), "москва", true, true, false));
+        assert!(!anchored(
+            "МОСКВА-1".as_bytes(),
+            "москва",
+            true,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn an_anchored_needle_longer_than_the_haystack_never_matches() {
+        assert!(!anchored(b"ab", "abc", true, false, true));
+        assert!(!anchored(b"ab", "abc", false, true, true));
+        assert!(!anchored(b"ab", "abc", true, false, false));
+        assert!(!anchored("аб".as_bytes(), "абвг", false, true, false));
+    }
+
+    /// Якорь смотрит на край ВСЕГО тела, а не валидного куска внутри него:
+    /// кириллица в начале protobuf-сообщения стоит не в начале сообщения.
+    #[test]
+    fn anchors_look_at_the_edge_of_the_whole_haystack() {
+        let mut head = vec![0xff];
+        head.extend_from_slice("Юг".as_bytes());
+        assert!(!anchored(&head, "юг", true, false, false));
+        assert!(anchored(&head, "юг", false, true, false));
+
+        let mut tail = Vec::from("Юг".as_bytes());
+        tail.push(0xff);
+        assert!(anchored(&tail, "юг", true, false, false));
+        assert!(!anchored(&tail, "юг", false, true, false));
+
+        // То же для ASCII-пути.
+        let mut ascii = vec![0xff];
+        ascii.extend_from_slice(b"key");
+        assert!(!anchored(&ascii, "key", true, false, false));
+        assert!(anchored(&ascii, "key", false, true, false));
+    }
+
+    /// Якоря работают и на нежёстком проходе: послабление касается пробелов
+    /// внутри совпадения, а не того, где оно начинается и кончается.
+    #[test]
+    fn anchors_hold_on_the_loose_pass_too() {
+        assert!(anchored(COMPACT, r#"{"id": 42,"#, true, false, true));
+        assert!(!anchored(COMPACT, r#""id": 42,"#, true, false, true));
+        assert!(anchored(
+            COMPACT,
+            r#""tags": ["a", "b"]}"#,
+            false,
+            true,
+            true
+        ));
+        assert!(!anchored(
+            COMPACT,
+            r#""tags": ["a", "b"]"#,
+            false,
+            true,
+            true
+        ));
+        assert!(anchored(PRETTY, "{\"id\": 42,", true, false, true));
+    }
+
+    /// При якоре конца перебор кандидатов не может остановиться на первом
+    /// совпадении: до края доходит второе.
+    #[test]
+    fn the_loose_pass_keeps_looking_for_a_candidate_that_reaches_the_end() {
+        // Тело сжатое, а запрос с пробелом: буквальный путь здесь не при чём,
+        // проверяется именно перебор на нежёстком.
+        let body = br#"{"a":1,"a":2}"#;
+        assert!(anchored(body, r#""a": 2}"#, false, true, true));
+        // А это совпадение есть, но до края не доходит.
+        assert!(!anchored(body, r#""a": 1,"#, false, true, true));
     }
 }

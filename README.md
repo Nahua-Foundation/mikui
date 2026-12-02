@@ -60,9 +60,13 @@ generated, and none of it comes from a real cluster.
 - **Debezium / Kafka Connect envelopes** are recognized and shown as a lens:
   `before`/`after` diff with human operation names (`create`, `update`, …),
   next to the untouched full envelope.
-- **Filters and search over the decoded body** — by key or by body, with or
-  without case sensitivity; filtering happens in Rust, before anything crosses
-  the UI boundary.
+- **Filters and search over the decoded body** — by key, headers, body, or all
+  of them at once, with or without case sensitivity; filtering happens in Rust,
+  before anything crosses the UI boundary.
+- **A query language for the search**, the same one the topic list uses:
+  `a b` for all of them, `a|b` for either, `!a` to exclude, `^a` and `a$` for
+  the edges, and `` `a b` `` for an exact phrase. A fragment pasted from the
+  message modal still works as-is — JSON whitespace never splits a condition.
 - **Deep search over the whole topic**: runs in the background without
   blocking the view, and can be stopped at any moment.
 - **Syntax highlighting and pretty-printing** for decoded bodies; large
