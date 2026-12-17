@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { ReactNode, useCallback, useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
   FolderOpen,
   Github,
   Gitlab,
+  Plus,
   RotateCw,
   Trash2,
 } from 'lucide-react';
@@ -28,18 +29,99 @@ const EMPTY_FORM = { url: '', gitRef: '', subdir: '', token: '', ca: '' };
 const NO_DEFAULTS: RepoDefaults = { url_prefix: null, host: null, has_token: false };
 
 /** Что писать в поле токена у каждого провайдера. Права называются теми
- *  словами, какими они названы у него самого: искать `read_repository` в
- *  интерфейсе GitHub негде, как и `Contents: read` в GitLab. */
+ *  словами, какими они названы у него самого: искать `read_api` в интерфейсе
+ *  GitHub негде, как и `Contents: read` в GitLab.
+ *
+ *  У GitLab названо `read_api`, а не `read_repository`, и это не придирка:
+ *  токен ровно с одним `read_repository` дерева не приносил, а подпись
+ *  советовала именно его. `read_api` проверен на живом токене и работает. */
 const TOKEN_HINT: Record<RepoKind, string> = {
-  gitlab: 'personal access token (read_repository)',
+  gitlab: 'personal access token (read_api)',
   github: 'personal access token (repo, or Contents: read)',
 };
+
+/** Зачем бывает нужен свой бандл корней. Вопрос «а это ещё что» задают именно
+ *  про это поле: остальные четыре хотя бы называют знакомые вещи. */
+const CA_HINT =
+  'Only for a server whose certificate is signed by a private CA — a corporate ' +
+  'TLS inspector, say. Empty means the system trust store, which is the usual case.';
 
 /** Образец URL проекта — по нему видно, что ждут адрес репозитория целиком. */
 const URL_HINT: Record<RepoKind, string> = {
   gitlab: 'https://gitlab.example.com/group/contracts',
   github: 'https://github.com/acme/contracts',
 };
+
+/** Имена необязательных полей — они же ключи в `form`. */
+type OptionalKey = 'gitRef' | 'subdir' | 'token' | 'ca';
+
+/**
+ * Необязательные поля: что написано на кнопке, что — над раскрытым полем и что
+ * рассказывает подсказка.
+ *
+ * Полей в форме пять, обязательное из них ОДНО, а раскрыты стояли все — и
+ * форма этим выглядела анкетой, которую надо заполнить целиком. Отсюда и
+ * вопрос «зачем мне указывать CA bundle»: поле на экране спрашивает, даже
+ * когда не требует. Теперь каждое из четырёх ждёт за кнопкой, а показывается
+ * по нажатию.
+ *
+ * Подсказка одна и та же на кнопке и на поле. Нужна она как раз на КНОПКЕ:
+ * вопрос «что это и зачем» возникает до нажатия, а не после, — а узнать ответ,
+ * нажав и поглядев на пустое поле, нельзя.
+ */
+const OPTIONAL_FIELDS: {
+  key: OptionalKey;
+  /** Подпись кнопки. Глагол обязателен: «Branch or tag» на кнопке читается как
+   *  название того, что уже задано, а не как предложение задать. */
+  action: string;
+  label: string;
+  placeholder: string;
+  hint: string;
+}[] = [
+  {
+    key: 'gitRef',
+    action: 'Specify branch or tag',
+    label: 'Branch or tag',
+    placeholder: 'default branch',
+    hint:
+      'Which branch or tag to read the contracts from. Left out, the app takes whatever ' +
+      'the project itself calls its default branch — the server names it, so there is no ' +
+      'guessing between master and main.',
+  },
+  {
+    key: 'subdir',
+    action: 'Specify directory',
+    // Про импорты сказано не из любви к подробностям: ровно этого и ждут от
+    // поля с таким названием — что скачается только названный каталог. Так
+    // однажды и было сделано, и восемнадцать наборов из девятнадцати перестали
+    // разбираться, потому что общие типы лежали в соседнем каталоге.
+    hint:
+      'Narrows where CONTRACTS are looked for, not what gets downloaded: only the .proto ' +
+      'files under this directory are offered as contracts, while imports inside them still ' +
+      'resolve against the whole repository. Left out, the whole tree is searched.',
+    label: 'Contracts in dir',
+    placeholder: 'whole repository',
+  },
+  {
+    key: 'token',
+    action: 'Add access token',
+    label: 'Access token',
+    // Подпись пустого поля у токена своя — она зависит от того, лежит ли уже
+    // сохранённый на этот хост секрет.
+    placeholder: '',
+    hint:
+      'Needed only for a project that is not public. The token is kept in the system ' +
+      'keychain, never in the config file, and is reused for the other projects of the ' +
+      'same server.',
+  },
+  {
+    key: 'ca',
+    action: 'Specify CA bundle',
+    label: 'CA bundle',
+    placeholder: 'system trust store',
+    hint: CA_HINT,
+  },
+];
 
 interface SchemaSourcesModalProps {
   open: boolean;
@@ -74,6 +156,23 @@ export function SchemaSourcesModal({ open, onOpenChange, onChanged }: SchemaSour
   /** Хост последнего источника ТОГО провайдера, чья форма открыта, и признак
    *  сохранённого на него токена. */
   const [defaults, setDefaults] = useState<RepoDefaults>(NO_DEFAULTS);
+  /** Какие необязательные поля сейчас раскрыты. Отсутствие ключа и `false` —
+   *  одно и то же: поле свёрнуто, на его месте кнопка. */
+  const [opened, setOpened] = useState<Partial<Record<OptionalKey, boolean>>>({});
+  /** Поле, раскрытое НАЖАТИЕМ, — ему и отдаётся фокус.
+   *
+   *  Отдельно от `opened` потому, что раскрыться поле может и само (токен,
+   *  сохранённый на хост), а вот фокус в таком случае забирать нельзя: заготовка
+   *  приезжает из бэкенда с задержкой, и человек в этот момент уже набирает URL
+   *  — курсор прыгнул бы у него из-под рук. */
+  const [focusField, setFocusField] = useState<OptionalKey | null>(null);
+
+  /** Форма в исходное: поля пусты, необязательные свёрнуты обратно в кнопки. */
+  const resetForm = useCallback(() => {
+    setForm(EMPTY_FORM);
+    setOpened({});
+    setFocusField(null);
+  }, []);
 
   const reload = useCallback(async () => {
     try {
@@ -92,11 +191,11 @@ export function SchemaSourcesModal({ open, onOpenChange, onChanged }: SchemaSour
   useEffect(() => {
     if (!open) return;
     setAdding(null);
-    setForm(EMPTY_FORM);
+    resetForm();
     setDefaults(NO_DEFAULTS);
     setExpanded(null);
     void reload();
-  }, [open, reload]);
+  }, [open, reload, resetForm]);
 
   /**
    * Общий хвост всех операций: успех перечитывает список и сообщает наружу.
@@ -148,24 +247,35 @@ export function SchemaSourcesModal({ open, onOpenChange, onChanged }: SchemaSour
    * у GitHub свой, и подставить чужой значило бы предложить приставку, которую
    * первым делом надо стереть.
    */
-  const handleOpenRepo = useCallback(async (kind: RepoKind) => {
-    setForm(EMPTY_FORM);
-    setDefaults(NO_DEFAULTS);
-    setAdding(kind);
-    try {
-      const loaded = await api.repoSourceDefaults(kind);
-      setDefaults(loaded);
-      // Только в пустое поле: пока ходили за заготовкой, человек мог уже
-      // вставить адрес, и затирать его ответом на вопрос, которого он не
-      // задавал, нельзя.
-      setForm((current) =>
-        current.url ? current : { ...current, url: loaded.url_prefix ?? '' },
-      );
-    } catch (e) {
-      // Не повод тревожить: без заготовки форма просто пустая, как и была.
-      console.error('Failed to read the repository defaults', e);
-    }
-  }, []);
+  const handleOpenRepo = useCallback(
+    async (kind: RepoKind) => {
+      resetForm();
+      setDefaults(NO_DEFAULTS);
+      setAdding(kind);
+      try {
+        const loaded = await api.repoSourceDefaults(kind);
+        setDefaults(loaded);
+        // Только в пустое поле: пока ходили за заготовкой, человек мог уже
+        // вставить адрес, и затирать его ответом на вопрос, которого он не
+        // задавал, нельзя.
+        setForm((current) =>
+          current.url ? current : { ...current, url: loaded.url_prefix ?? '' },
+        );
+        // Сохранённый токен разворачивает своё поле сам, без нажатия. Свёрнутая
+        // кнопка «Add access token» утверждала бы, что токена нет, — а он есть,
+        // лежит на этот хост и будет использован молча. Вдобавок «forget saved
+        // token» живёт внутри раскрытого поля, и спрятать его значит спрятать
+        // единственный способ убрать секрет из приложения.
+        if (loaded.has_token) {
+          setOpened((current) => ({ ...current, token: true }));
+        }
+      } catch (e) {
+        // Не повод тревожить: без заготовки форма просто пустая, как и была.
+        console.error('Failed to read the repository defaults', e);
+      }
+    },
+    [resetForm],
+  );
 
   const handleAddRepo = useCallback(async () => {
     const url = form.url.trim();
@@ -185,17 +295,9 @@ export function SchemaSourcesModal({ open, onOpenChange, onChanged }: SchemaSour
       `Added ${url}`,
     );
     if (!ok) return;
-    setForm(EMPTY_FORM);
+    resetForm();
     setAdding(null);
-  }, [adding, form, run]);
-
-  const handleForgetToken = useCallback(async () => {
-    if (!defaults.host || !adding) return;
-    await run(
-      () => api.forgetHostToken(adding, defaults.host!),
-      `Forgot the token for ${defaults.host}`,
-    );
-  }, [adding, defaults.host, run]);
+  }, [adding, form, run, resetForm]);
 
   /**
    * Сохранённый токен подойдёт тому, что набрано в поле URL.
@@ -209,6 +311,69 @@ export function SchemaSourcesModal({ open, onOpenChange, onChanged }: SchemaSour
   const typedHost = hostOf(form.url);
   const savedToken =
     defaults.has_token && !!defaults.host && (!typedHost || typedHost === defaults.host);
+
+  /** Раскрывает поле нажатием — с фокусом: иначе нажимать пришлось бы дважды. */
+  const openField = useCallback((key: OptionalKey) => {
+    setOpened((current) => ({ ...current, [key]: true }));
+    setFocusField(key);
+  }, []);
+
+  /**
+   * Сворачивает поле обратно в кнопку, если в нём ничего не набрано.
+   *
+   * Зовётся на потере фокуса, то есть на клике мимо, на Tab и на закрытии окна
+   * мышью. Смысл в том, что раскрытое пустое поле — это та же анкета, от
+   * которой уходили: оно спрашивает, ничего не требуя. Набранное, наоборот,
+   * остаётся на виду, иначе форма прятала бы то, что отправит.
+   */
+  const collapseIfEmpty = useCallback(
+    (key: OptionalKey) => {
+      // Сохранённый токен — тоже содержимое, просто не набранное руками: в
+      // пустом поле стоит «saved for …», а рядом — «forget saved token».
+      // Свернуть его значит спрятать и подпись, и кнопку, оставив секрет
+      // работать молча.
+      if (form[key].trim() || (key === 'token' && savedToken)) return;
+      setOpened((current) => ({ ...current, [key]: false }));
+    },
+    [form, savedToken],
+  );
+
+  /**
+   * Убирает сохранённый на хост токен из системного хранилища.
+   *
+   * Признак токена гасится здесь же, по ответу, — и в этом вся суть. Заготовку
+   * (`defaults`) спрашивают один раз, на раскрытии формы, и сама она о забытом
+   * токене не узнаёт: кнопка оставалась на месте, нажать её можно было сколько
+   * угодно раз, и каждый раз в ответ прилетало бодрое «Forgot the token» — про
+   * секрет, которого в хранилище уже нет.
+   *
+   * Мимо `run` намеренно: библиотека от этого не меняется — ни источника, ни
+   * файла в ней не прибавилось и не убавилось, — а `run` перечитал бы список и
+   * сообщил наружу об изменении, заставив открытую таблицу впустую
+   * перепроверять, чем она декодирует тела.
+   */
+  const handleForgetToken = useCallback(async () => {
+    const host = defaults.host;
+    if (!host || !adding) return;
+    setBusy(true);
+    try {
+      await api.forgetHostToken(adding, host);
+      setDefaults((current) => ({ ...current, has_token: false }));
+      toast.success(`Forgot the token for ${host}`);
+    } catch (e) {
+      console.error('Failed to forget the host token', e);
+      toast.error(describeError(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [adding, defaults.host]);
+
+  /** Подпись пустого поля токена: сохранённый секрет о себе и сообщает. */
+  const tokenPlaceholder = savedToken
+    ? `saved for ${defaults.host} — type to replace`
+    : adding
+      ? TOKEN_HINT[adding]
+      : '';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -247,79 +412,84 @@ export function SchemaSourcesModal({ open, onOpenChange, onChanged }: SchemaSour
 
           {adding ? (
             <div className="space-y-2 rounded border border-edge p-3">
-              <Label className="font-mono text-xs text-soft">
+              <FieldLabel required hint="The project page URL, copied from the address bar">
                 {REPO_LABEL[adding]} project URL
-              </Label>
+              </FieldLabel>
               <Input
                 value={form.url}
                 onChange={(e) => setForm({ ...form, url: e.target.value })}
                 placeholder={URL_HINT[adding]}
                 className="bg-surface border-edge text-strong font-mono text-xs"
               />
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  {/* Пусто — ветка проекта по умолчанию: её спросят у API, а не
-                      заставят выяснять, `master` там или `main`. */}
-                  <Label className="font-mono text-xs text-soft">Branch or tag</Label>
-                  <Input
-                    value={form.gitRef}
-                    onChange={(e) => setForm({ ...form, gitRef: e.target.value })}
-                    placeholder="default branch"
-                    className="bg-surface border-edge text-strong font-mono text-xs"
-                  />
-                </div>
-                <div className="space-y-1">
-                  {/* «in dir», а не просто «in»: без слова про каталог поле
-                      читается как «контракты такие-то», а не «ищи их там». А
-                      сама подпись — не «что скачивать»: указанный `internal`
-                      однажды оставил без импортов всё, что тянет общие типы из
-                      соседнего `pkg`. */}
-                  <Label className="font-mono text-xs text-soft">Contracts in dir</Label>
-                  <Input
-                    value={form.subdir}
-                    onChange={(e) => setForm({ ...form, subdir: e.target.value })}
-                    placeholder="whole repository"
-                    className="bg-surface border-edge text-strong font-mono text-xs"
-                  />
-                </div>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <Label className="font-mono text-xs text-soft">Access token</Label>
-                {/* Сохранённый токен — на ХОСТ, а не на проект: PAT выдают на
-                    человека и на инсталляцию, и заводить его заново на каждый
-                    из десятков тысяч репозиториев сервера незачем. Забыть —
-                    тут же, иначе секрет, переживающий все источники, нечем
-                    убрать из приложения. */}
-                {savedToken && (
-                  <button
-                    type="button"
-                    onClick={() => void handleForgetToken()}
-                    disabled={busy}
-                    className="font-mono text-[11px] text-dim hover:text-brand disabled:opacity-50 bg-transparent border-none cursor-pointer"
-                    title={`Remove the saved token for ${defaults.host} from the system keychain`}
-                  >
-                    forget saved token
-                  </button>
+              {/* Необязательное — за кнопками. Заголовок на всю четвёрку, а не
+                  пометка на каждой: слово «optional», повторённое четыре раза
+                  подряд, перестаёт читаться вовсе. У раскрытого поля пометка
+                  своя — там оно уже одно. */}
+              <Label className="font-mono text-xs text-dim pt-1">Optional</Label>
+              {/* `flex-wrap`, а не сетка: свёрнутые кнопки встают в строку
+                  по своей ширине, а раскрытое поле берёт строку целиком
+                  (`w-full`) — путь к бандлу и URL ветки в половину окна не
+                  помещаются. Порядок полей при этом не меняется: поле
+                  разворачивается там же, где стояла кнопка. */}
+              <div className="flex flex-wrap items-start gap-2">
+                {OPTIONAL_FIELDS.map((field) =>
+                  opened[field.key] ? (
+                    <div key={field.key} className="w-full space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <FieldLabel hint={field.hint}>{field.label}</FieldLabel>
+                        {/* Сохранённый токен — на ХОСТ, а не на проект: PAT
+                            выдают на человека и на инсталляцию, и заводить его
+                            заново на каждый из десятков тысяч репозиториев
+                            сервера незачем. Забыть — тут же, иначе секрет,
+                            переживающий все источники, нечем убрать из
+                            приложения. */}
+                        {field.key === 'token' && savedToken && (
+                          <button
+                            type="button"
+                            onClick={() => void handleForgetToken()}
+                            disabled={busy}
+                            className="font-mono text-[11px] text-dim hover:text-brand disabled:opacity-50 bg-transparent border-none cursor-pointer"
+                            title={`Remove the saved token for ${defaults.host} from the system keychain`}
+                          >
+                            forget saved token
+                          </button>
+                        )}
+                      </div>
+                      <Input
+                        // Фокус — только раскрытому нажатием (см. `focusField`).
+                        autoFocus={focusField === field.key}
+                        type={field.key === 'token' ? 'password' : 'text'}
+                        value={form[field.key]}
+                        title={field.hint}
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          setForm((current) => ({ ...current, [field.key]: value }));
+                        }}
+                        onBlur={() => collapseIfEmpty(field.key)}
+                        placeholder={
+                          field.key === 'token' ? tokenPlaceholder : field.placeholder
+                        }
+                        className="bg-surface border-edge text-strong font-mono text-xs"
+                      />
+                    </div>
+                  ) : (
+                    // Пунктиром и приглушённо — чтобы кнопка «добавить поле» не
+                    // спорила по весу с `Fetch` внизу: это предложение, а не
+                    // действие, которого от человека ждут.
+                    <Button
+                      key={field.key}
+                      onClick={() => openField(field.key)}
+                      variant="outline"
+                      size="sm"
+                      title={field.hint}
+                      className="min-w-0 bg-transparent border-edge border-dashed text-dim hover:bg-edge hover:text-strong font-mono text-xs"
+                    >
+                      <Plus className="size-3.5" />
+                      {field.action}
+                    </Button>
+                  ),
                 )}
               </div>
-              <Input
-                type="password"
-                value={form.token}
-                onChange={(e) => setForm({ ...form, token: e.target.value })}
-                placeholder={
-                  savedToken
-                    ? `saved for ${defaults.host} — type to replace`
-                    : TOKEN_HINT[adding]
-                }
-                className="bg-surface border-edge text-strong font-mono text-xs"
-              />
-              <Label className="font-mono text-xs text-soft">CA bundle</Label>
-              <Input
-                value={form.ca}
-                onChange={(e) => setForm({ ...form, ca: e.target.value })}
-                placeholder="system trust store"
-                className="bg-surface border-edge text-strong font-mono text-xs"
-              />
               <div className="flex gap-2 pt-1">
                 <Button
                   onClick={() => setAdding(null)}
@@ -438,6 +608,39 @@ function shortPath(path: string): string {
   const parts = path.split('/');
   if (parts.length < 3) return path;
   return `${parts[0]}/…/${parts[parts.length - 1]}`;
+}
+
+/**
+ * Подпись поля формы вместе с пометкой, обязательно ли оно.
+ *
+ * Обязательное в форме репозитория ровно ОДНО — адрес проекта, — а спрашивали
+ * про все пять, и чаще всего про CA bundle: «зачем мне это указывать». Ответ
+ * «незачем, оставь пустым» в форме был, но только в `placeholder`, а тот
+ * отвечает на другой вопрос — что будет, если поле пустое, — и не говорит, что
+ * пустым его оставить МОЖНО. Человек, который не знает, что такое бандл корней,
+ * из `system trust store` этого и не вычитает.
+ *
+ * Пометка словом, а не звёздочкой: звёздочка требует легенды, а легенде в окне
+ * места нет — и читается она как «что-то тут обязательно» ровно до тех пор,
+ * пока не найдёшь, где объяснено, что именно.
+ */
+function FieldLabel({
+  children,
+  required = false,
+  hint,
+}: {
+  children: ReactNode;
+  required?: boolean;
+  hint?: string;
+}) {
+  return (
+    // `Label` сам по себе `flex` с зазором, так что пометка отделяется от
+    // подписи без дополнительных отступов.
+    <Label className="font-mono text-xs text-soft" title={hint}>
+      {children}
+      <span className="text-dim font-normal">{required ? 'required' : 'optional'}</span>
+    </Label>
+  );
 }
 
 interface SourceRowProps {

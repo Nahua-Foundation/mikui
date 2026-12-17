@@ -8,12 +8,29 @@
 //! # Чем отличаются провайдеры
 //!
 //! Ровно тремя вещами: базой API, адресом архива и заголовком с токеном. Всё
-//! остальное — ветка по умолчанию (поле `default_branch` называется одинаково у
-//! обоих), пределы, распаковка, снятие верхнего каталога — совпадает буквально,
-//! поэтому скачивание здесь одно, а различия собраны в четырёх коротких
+//! остальное — пределы, распаковка, снятие верхнего каталога — совпадает
+//! буквально, поэтому скачивание здесь одно, а различия собраны в трёх коротких
 //! функциях рядом с ним. Заводить второй модуль ради трёх строк значило бы
 //! развести по двум местам то единственное, что у них общего и ломается, —
 //! распаковку.
+//!
+//! # Один запрос, а не два
+//!
+//! Ветку по умолчанию у сервера не спрашивают: архив БЕЗ указанной ветки оба
+//! отдают с её верхушки сами — у GitLab параметр `sha` необязателен, у GitHub
+//! необязателен последний сегмент `/tarball`.
+//!
+//! Запрос к карточке проекта (`/projects/:id` у GitLab, `/repos/:owner/:repo` у
+//! GitHub) ради одного поля `default_branch` здесь был и оказался не просто
+//! лишним, а вредным: карточка живёт за правом `read_api`, и токен, выданный с
+//! одним `read_repository`, спотыкался на ней — то есть ещё до того, как дело
+//! доходило до самого архива. Подсказка в форме советовала при этом ровно
+//! `read_repository`.
+//!
+//! Потеря от снятого запроса одна: 404 больше не различает «нет проекта» и «нет
+//! такой ветки». Он их и не различал — ветку мы в том запросе как раз и
+//! УЗНАВАЛИ, а не проверяли, — и текст 404 с самого начала называет обе
+//! причины.
 //!
 //! Токен — personal access token: у GitLab в заголовке `PRIVATE-TOKEN`, у
 //! GitHub в `Authorization: Bearer` (так принимаются и классические, и
@@ -63,9 +80,10 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// возмутиться.
 const MAX_DOWNLOAD: u64 = 64 * 1024 * 1024;
 
-/// Забирает дерево проекта. `git_ref` пуст — спросить ветку по умолчанию.
+/// Забирает дерево проекта. `git_ref` пуст — взять ветку по умолчанию, её
+/// подставит сам сервер (см. шапку модуля).
 ///
-/// Подкаталога здесь нет намеренно — см. шапку модуля.
+/// Подкаталога здесь нет намеренно — тоже см. шапку модуля.
 pub fn repo(
     kind: SourceKind,
     url: &str,
@@ -84,15 +102,12 @@ pub fn repo(
     let api = api_base(&site, kind);
     let agent = http::agent(ca_bundle, TIMEOUT)?;
 
-    let git_ref = match git_ref.map(str::trim).filter(|r| !r.is_empty()) {
-        Some(explicit) => explicit.to_string(),
-        None => default_branch(&agent, &api, &project, kind, token)?,
-    };
+    let git_ref = git_ref.map(str::trim).filter(|r| !r.is_empty());
 
-    let mut response = request(&agent, &archive_url(&api, &project, &git_ref, kind), kind, token)?;
+    let mut response = request(&agent, &archive_url(&api, &project, git_ref, kind), kind, token)?;
     let status = response.status().as_u16();
     if status != 200 {
-        return Err(explain(status, &project, &git_ref, kind));
+        return Err(explain(status, &project, git_ref, kind));
     }
 
     let archive = response
@@ -146,68 +161,31 @@ fn is_github_com(site: &str) -> bool {
     host == "github.com" || host == "www.github.com"
 }
 
-/// Адрес самого проекта — по нему спрашивают ветку по умолчанию.
-fn project_url(api: &str, project: &str, kind: SourceKind) -> String {
-    match kind {
-        SourceKind::Github => format!("{api}/repos/{}", encode_path(project)),
-        _ => format!("{api}/api/v4/projects/{}", encode(project)),
-    }
-}
-
-/// Адрес архива дерева.
+/// Адрес архива дерева. `git_ref` пуст — ветку подставит сам сервер.
 ///
 /// Ветка у GitLab едет параметром запроса, у GitHub — последним сегментом пути,
 /// и слэши в ней (`release/2024`) там остаются слэшами: `%2F` этот адрес
 /// ломает.
-fn archive_url(api: &str, project: &str, git_ref: &str, kind: SourceKind) -> String {
+fn archive_url(api: &str, project: &str, git_ref: Option<&str>, kind: SourceKind) -> String {
     match kind {
-        SourceKind::Github => format!(
-            "{api}/repos/{}/tarball/{}",
-            encode_path(project),
-            encode_path(git_ref)
-        ),
-        _ => format!(
-            "{api}/api/v4/projects/{}/repository/archive.tar.gz?sha={}",
-            encode(project),
-            encode(git_ref)
-        ),
+        SourceKind::Github => {
+            let base = format!("{api}/repos/{}/tarball", encode_path(project));
+            match git_ref {
+                Some(git_ref) => format!("{base}/{}", encode_path(git_ref)),
+                None => base,
+            }
+        }
+        _ => {
+            let base = format!(
+                "{api}/api/v4/projects/{}/repository/archive.tar.gz",
+                encode(project)
+            );
+            match git_ref {
+                Some(git_ref) => format!("{base}?sha={}", encode(git_ref)),
+                None => base,
+            }
+        }
     }
-}
-
-/// Ветка проекта по умолчанию.
-///
-/// Лишний запрос, и он того стоит: у репозиториев то `master`, то `main`, то
-/// своё, и заставлять человека это выяснять — значит заставлять его
-/// выяснять то, что API скажет само.
-///
-/// Разбор ответа общий на обоих: поле называется `default_branch` и у GitLab, и
-/// у GitHub.
-fn default_branch(
-    agent: &ureq::Agent,
-    api: &str,
-    project: &str,
-    kind: SourceKind,
-    token: Option<&str>,
-) -> Result<String, String> {
-    let url = project_url(api, project, kind);
-    let mut response = request(agent, &url, kind, token)?;
-    let status = response.status().as_u16();
-    if status != 200 {
-        return Err(explain(status, project, "the default branch", kind));
-    }
-    let body = response.body_mut().read_to_string().map_err(|e| {
-        format!("can't read the {} response for {project}: {e}", provider(kind))
-    })?;
-
-    #[derive(serde::Deserialize)]
-    struct Project {
-        default_branch: Option<String>,
-    }
-    let parsed: Project = serde_json::from_str(&body)
-        .map_err(|e| format!("unexpected {} response for {project}: {e}", provider(kind)))?;
-    parsed.default_branch.ok_or_else(|| {
-        format!("{project} has no default branch — name the branch or tag explicitly")
-    })
 }
 
 fn request(
@@ -246,20 +224,33 @@ fn request(
 /// Права называются теми словами, какими они названы у провайдера: советовать
 /// обладателю fine-grained токена GitHub «добавить scope read_repository»
 /// значило бы отправить его искать то, чего в его интерфейсе нет.
-fn explain(status: u16, project: &str, git_ref: &str, kind: SourceKind) -> String {
+///
+/// У GitLab назван один `read_api`, и `read_repository` рядом с ним больше не
+/// стоит. Стоял — и отправлял чинить не туда: токен, выданный ровно с ним
+/// одним, дерева не приносил, а человек читал в ошибке имя права, которое у
+/// него УЖЕ стояло, и шёл проверять URL и доступ к проекту. `read_api` проверен
+/// на живом токене: его одного хватает.
+fn explain(status: u16, project: &str, git_ref: Option<&str>, kind: SourceKind) -> String {
     let who = provider(kind);
+    // Ветки могло и не быть названо: тогда её подставил сервер, и назвать её
+    // нечем — имени мы не знаем, а выдумывать `master` или `main` здесь значило
+    // бы соврать в той самой строке, по которой пойдут разбираться.
+    let at = match git_ref {
+        Some(git_ref) => format!("at {git_ref}"),
+        None => "on its default branch".to_string(),
+    };
     let scope = match kind {
         SourceKind::Github => "it needs the `repo` scope (classic) or Contents: read (fine-grained)",
-        _ => "it needs the read_api or read_repository scope",
+        _ => "it needs the read_api scope",
     };
     match status {
         401 => format!("{who} did not accept the token for {project} (401) — it may be expired or revoked"),
         403 => format!("the {who} token has no access to {project} (403) — {scope}"),
         404 => format!(
-            "{who} has no {project} at {git_ref} (404) — check the project URL, the branch, \
+            "{who} has no {project} {at} (404) — check the project URL, the branch, \
              and that the token can see private repositories"
         ),
-        other => format!("{who} answered {other} for {project} at {git_ref}"),
+        other => format!("{who} answered {other} for {project} {at}"),
     }
 }
 
@@ -574,14 +565,19 @@ mod tests {
     #[test]
     fn the_archive_url_matches_what_each_provider_serves() {
         assert_eq!(
-            archive_url("https://api.github.com", "acme/contracts", "release/2024", SourceKind::Github),
+            archive_url(
+                "https://api.github.com",
+                "acme/contracts",
+                Some("release/2024"),
+                SourceKind::Github
+            ),
             "https://api.github.com/repos/acme/contracts/tarball/release/2024"
         );
         assert_eq!(
             archive_url(
                 "https://gitlab.example.com",
                 "group/sub/proj",
-                "release/2024",
+                Some("release/2024"),
                 SourceKind::Gitlab
             ),
             "https://gitlab.example.com/api/v4/projects/group%2Fsub%2Fproj\
@@ -589,17 +585,46 @@ mod tests {
         );
     }
 
+    /// Ветка не названа — её не должно быть и в адресе: пустой `sha=` у GitLab
+    /// и висящий слэш у GitHub это не «ветка по умолчанию», а мимо. Ровно на
+    /// этих двух адресах и держится то, что карточку проекта больше не
+    /// спрашивают, — а вместе с ней и право `read_api`.
+    #[test]
+    fn an_archive_without_a_ref_asks_for_the_default_branch() {
+        assert_eq!(
+            archive_url("https://api.github.com", "acme/contracts", None, SourceKind::Github),
+            "https://api.github.com/repos/acme/contracts/tarball"
+        );
+        assert_eq!(
+            archive_url("https://gitlab.example.com", "group/sub/proj", None, SourceKind::Gitlab),
+            "https://gitlab.example.com/api/v4/projects/group%2Fsub%2Fproj\
+             /repository/archive.tar.gz"
+        );
+    }
+
     /// Совет про права называется словами того провайдера, у которого их
-    /// выдают: `read_repository` в интерфейсе GitHub искать негде.
+    /// выдают: `read_api` в интерфейсе GitHub искать негде.
+    ///
+    /// У GitLab проверяется заодно, что советуют именно `read_api`: совет
+    /// «добавьте read_repository» получал как раз тот, у кого ровно оно и
+    /// стояло, — и шёл по ошибке проверять URL проекта.
     #[test]
     fn the_scope_advice_names_what_the_provider_calls_it() {
-        let github = explain(403, "acme/contracts", "main", SourceKind::Github);
+        let github = explain(403, "acme/contracts", Some("main"), SourceKind::Github);
         assert!(github.contains("GitHub"), "{github}");
         assert!(github.contains("Contents: read"), "{github}");
 
-        let gitlab = explain(403, "group/proj", "master", SourceKind::Gitlab);
+        let gitlab = explain(403, "group/proj", Some("master"), SourceKind::Gitlab);
         assert!(gitlab.contains("GitLab"), "{gitlab}");
-        assert!(gitlab.contains("read_repository"), "{gitlab}");
+        assert!(gitlab.contains("read_api"), "{gitlab}");
+    }
+
+    /// Ветку мог подставить сервер — тогда её имени у нас нет, и в тексте
+    /// ошибки не должно оказаться ни пустого места, ни выдуманного `master`.
+    #[test]
+    fn an_error_without_a_named_ref_still_reads_as_a_sentence() {
+        let text = explain(404, "group/proj", None, SourceKind::Gitlab);
+        assert!(text.contains("no group/proj on its default branch"), "{text}");
     }
 
     /// Путь проекта едет в API одним сегментом: слэши обязаны стать `%2F`.
